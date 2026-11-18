@@ -1,15 +1,19 @@
 package com.example.data
 
+import com.example.data.remote.NominatimAddress
 import com.example.data.remote.NominatimApi
 import com.example.data.remote.NominatimResult
 import com.example.data.remote.OverpassApi
 import com.example.data.remote.OverpassElement
+import com.example.data.remote.PhotonApi
+import com.example.data.remote.PhotonFeature
 import com.example.data.remote.PlacesNetworkClient
 import com.example.model.LocalPlace
 import com.example.model.PlaceCategory
 import com.example.model.PlacesSearchResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.atan2
@@ -20,8 +24,27 @@ import kotlin.math.sqrt
 class PlacesRepository(
     private val locationHelper: LocationHelper,
     private val nominatimApi: NominatimApi = PlacesNetworkClient.nominatimApi,
-    private val overpassApi: OverpassApi = PlacesNetworkClient.overpassApi
+    private val overpassApi: OverpassApi = PlacesNetworkClient.overpassApi,
+    private val photonApi: PhotonApi = PlacesNetworkClient.photonApi
 ) {
+    private data class BoundingBox(
+        val south: Double,
+        val west: Double,
+        val north: Double,
+        val east: Double
+    ) {
+        fun toOverpassBbox(): String =
+            String.format(Locale.US, "%.5f,%.5f,%.5f,%.5f", south, west, north, east)
+
+        // Nominatim viewbox: left,top,right,bottom (minLon,maxLat,maxLon,minLat)
+        fun toNominatimViewbox(): String =
+            String.format(Locale.US, "%.5f,%.5f,%.5f,%.5f", west, north, east, south)
+
+        // Photon bbox: minLon,minLat,maxLon,maxLat
+        fun toPhotonBbox(): String =
+            String.format(Locale.US, "%.5f,%.5f,%.5f,%.5f", west, south, east, north)
+    }
+
     suspend fun searchByZipCode(zipInput: String, radiusMeters: Int): Result<PlacesSearchResult> {
         val cleanedZip = zipInput.trim()
         if (cleanedZip.isBlank()) {
@@ -76,28 +99,45 @@ class PlacesRepository(
             val areaLabel = areaLabelOverride?.takeIf { it.isNotBlank() }
                 ?: resolveAreaLabel(latitude, longitude)
 
-            val query = buildOverpassQuery(latitude, longitude, radiusMeters)
-            val response = fetchOverpassWithFallback(query)
+            val bbox = computeBoundingBox(latitude, longitude, radiusMeters)
 
-            val seenKeys = HashSet<String>()
-            val places = response.elements.mapNotNull { element ->
-                mapElementToLocalPlace(
-                    element = element,
+            // 1. Fast Overpass attempt (5s timeout, nw + bounding box)
+            val overpassPlaces = tryOverpassSearch(bbox, latitude, longitude, areaLabel)
+
+            // 2. Reliable Nominatim bounded tag search fallback if Overpass is busy/slow
+            val rawPlaces = if (overpassPlaces.isNotEmpty()) {
+                overpassPlaces
+            } else {
+                val nominatimPlaces = searchWithNominatimBounded(
+                    bbox = bbox,
                     centerLat = latitude,
                     centerLon = longitude,
                     areaLabel = areaLabel
                 )
-            }.filter { place ->
-                val dedupKey = "${place.name.lowercase(Locale.ROOT)}_${place.category.name}"
-                seenKeys.add(dedupKey)
-            }.sortedBy { it.distanceMeters }
+                if (nominatimPlaces.isNotEmpty()) {
+                    nominatimPlaces
+                } else {
+                    // 3. Third-tier Photon search fallback
+                    searchWithPhoton(bbox, latitude, longitude, areaLabel)
+                }
+            }
+
+            val maxAllowedDistance = radiusMeters * 1.18
+            val seenKeys = HashSet<String>()
+            val filtered = rawPlaces
+                .filter { it.distanceMeters <= maxAllowedDistance }
+                .filter { place ->
+                    val dedupKey = "${place.name.lowercase(Locale.ROOT)}_${place.category.name}"
+                    seenKeys.add(dedupKey)
+                }
+                .sortedBy { it.distanceMeters }
 
             Result.success(
                 PlacesSearchResult(
                     areaLabel = areaLabel,
                     centerLat = latitude,
                     centerLon = longitude,
-                    places = places
+                    places = filtered
                 )
             )
         } catch (e: CancellationException) {
@@ -105,6 +145,135 @@ class PlacesRepository(
         } catch (e: Exception) {
             Result.failure(Exception(friendlyNetworkError(e), e))
         }
+    }
+
+    private fun computeBoundingBox(lat: Double, lon: Double, radiusMeters: Int): BoundingBox {
+        val latDelta = radiusMeters / 111_320.0
+        val cosLat = cos(Math.toRadians(lat)).coerceAtLeast(0.15)
+        val lonDelta = radiusMeters / (111_320.0 * cosLat)
+        return BoundingBox(
+            south = (lat - latDelta).coerceIn(-89.9, 89.9),
+            west = (lon - lonDelta).coerceIn(-179.9, 179.9),
+            north = (lat + latDelta).coerceIn(-89.9, 89.9),
+            east = (lon + lonDelta).coerceIn(-179.9, 179.9)
+        )
+    }
+
+    private suspend fun tryOverpassSearch(
+        bbox: BoundingBox,
+        centerLat: Double,
+        centerLon: Double,
+        areaLabel: String
+    ): List<LocalPlace> {
+        val box = bbox.toOverpassBbox()
+        val query = """
+            [out:json][timeout:4];
+            (
+              nw["amenity"~"^(restaurant|cafe|fast_food|bakery|ice_cream|bar|pub|fuel|charging_station|marketplace)$"]($box);
+              nw["tourism"~"^(attraction|museum|viewpoint|gallery|theme_park|zoo|aquarium|artwork)$"]($box);
+              nw["historic"~"^(monument|memorial|castle|ruins)$"]($box);
+              nw["leisure"~"^(park|nature_reserve|garden)$"]($box);
+              nw["shop"~"^(supermarket|convenience|department_store|mall|gift|clothes|books|boutique|outdoor|hardware|pharmacy|souvenir)$"]($box);
+            );
+            out center 180;
+        """.trimIndent()
+
+        return try {
+            val response = overpassApi.queryPlaces("https://overpass-api.de/api/interpreter", query)
+            response.elements.mapNotNull { element ->
+                mapElementToLocalPlace(element, centerLat, centerLon, areaLabel)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private suspend fun searchWithNominatimBounded(
+        bbox: BoundingBox,
+        centerLat: Double,
+        centerLon: Double,
+        areaLabel: String
+    ): List<LocalPlace> {
+        val viewbox = bbox.toNominatimViewbox()
+        val tagQueries: List<Pair<String, PlaceCategory>> = listOf(
+            "[amenity=restaurant]" to PlaceCategory.RESTAURANT,
+            "[amenity=cafe]" to PlaceCategory.RESTAURANT,
+            "[amenity=fuel]" to PlaceCategory.GAS_STATION,
+            "[amenity=charging_station]" to PlaceCategory.GAS_STATION,
+            "[tourism=attraction]" to PlaceCategory.ATTRACTION,
+            "[tourism=museum]" to PlaceCategory.ATTRACTION,
+            "[leisure=park]" to PlaceCategory.ATTRACTION,
+            "[shop=supermarket]" to PlaceCategory.STORE,
+            "[shop=convenience]" to PlaceCategory.STORE,
+            "[shop=department_store]" to PlaceCategory.STORE
+        )
+
+        val collected = mutableListOf<LocalPlace>()
+        var lastError: Exception? = null
+        var anySuccess = false
+
+        for ((index, entry) in tagQueries.withIndex()) {
+            val (tagQuery, category) = entry
+            if (index > 0) delay(120)
+            try {
+                val hits = nominatimApi.searchBounded(
+                    query = tagQuery,
+                    viewbox = viewbox,
+                    limit = 20
+                )
+                anySuccess = true
+                hits.mapNotNullTo(collected) { hit ->
+                    mapNominatimHitToLocalPlace(hit, category, centerLat, centerLon, areaLabel)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+
+        if (!anySuccess && lastError != null) {
+            throw lastError
+        }
+        return collected
+    }
+
+    private suspend fun searchWithPhoton(
+        bbox: BoundingBox,
+        centerLat: Double,
+        centerLon: Double,
+        areaLabel: String
+    ): List<LocalPlace> {
+        val box = bbox.toPhotonBbox()
+        val keywordQueries = listOf(
+            "restaurant" to PlaceCategory.RESTAURANT,
+            "gas station" to PlaceCategory.GAS_STATION,
+            "museum" to PlaceCategory.ATTRACTION,
+            "supermarket" to PlaceCategory.STORE
+        )
+
+        val collected = mutableListOf<LocalPlace>()
+        for ((keyword, defaultCategory) in keywordQueries) {
+            try {
+                val response = photonApi.searchPlaces(
+                    query = keyword,
+                    lat = centerLat,
+                    lon = centerLon,
+                    bbox = box,
+                    limit = 20
+                )
+                response.features.mapNotNullTo(collected) { feature ->
+                    mapPhotonFeatureToLocalPlace(feature, defaultCategory, centerLat, centerLon, areaLabel)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Continue trying remaining categories
+            }
+        }
+        return collected
     }
 
     private suspend fun resolveZipCode(zip: String): Pair<Coordinates, String>? =
@@ -168,29 +337,85 @@ class PlacesRepository(
             ?: fallback
     }
 
-    private suspend fun fetchOverpassWithFallback(query: String) =
-        try {
-            overpassApi.queryPlaces("https://overpass-api.de/api/interpreter", query)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            overpassApi.queryPlaces("https://overpass.kumi.systems/api/interpreter", query)
-        }
+    private fun mapNominatimHitToLocalPlace(
+        hit: NominatimResult,
+        fallbackCategory: PlaceCategory,
+        centerLat: Double,
+        centerLon: Double,
+        areaLabel: String
+    ): LocalPlace? {
+        val name = hit.name?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val lat = hit.lat.toDoubleOrNull() ?: return null
+        val lon = hit.lon.toDoubleOrNull() ?: return null
 
-    private fun buildOverpassQuery(lat: Double, lon: Double, radiusMeters: Int): String {
-        return """
-            [out:json][timeout:20];
-            (
-              nwr["amenity"~"^(restaurant|cafe|fast_food|bakery|ice_cream|bar|pub)$"](around:$radiusMeters,$lat,$lon);
-              nwr["amenity"~"^(fuel|charging_station)$"](around:$radiusMeters,$lat,$lon);
-              nwr["tourism"~"^(attraction|museum|viewpoint|gallery|theme_park|zoo|aquarium|artwork)$"](around:$radiusMeters,$lat,$lon);
-              nwr["historic"~"^(monument|memorial|castle|ruins)$"](around:$radiusMeters,$lat,$lon);
-              nwr["leisure"~"^(park|nature_reserve|garden)$"](around:$radiusMeters,$lat,$lon);
-              nwr["shop"~"^(supermarket|convenience|department_store|mall|gift|clothes|books|boutique|outdoor|hardware|pharmacy|souvenir)$"](around:$radiusMeters,$lat,$lon);
-              nwr["amenity"="marketplace"](around:$radiusMeters,$lat,$lon);
-            );
-            out center 180;
-        """.trimIndent()
+        val extra = hit.extratags.orEmpty()
+        val rawSub = extra["cuisine"]?.split(";", ",")?.firstOrNull()?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: extra["brand"]?.trim()?.takeIf { it.isNotBlank() }
+            ?: hit.type?.takeIf { it.isNotBlank() }
+            ?: fallbackCategory.displayName
+
+        val osmType = hit.osmType?.takeIf { it.isNotBlank() } ?: "node"
+        val osmId = hit.osmId ?: name.hashCode().toLong()
+        val address = formatNominatimAddress(hit.address, areaLabel)
+
+        return LocalPlace(
+            placeKey = "osm_${osmType}_$osmId",
+            name = name,
+            category = fallbackCategory,
+            subCategory = prettifyTag(rawSub),
+            address = address,
+            latitude = lat,
+            longitude = lon,
+            phone = (extra["phone"] ?: extra["contact:phone"]).orEmpty().trim(),
+            website = (extra["website"] ?: extra["contact:website"]).orEmpty().trim(),
+            openingHours = extra["opening_hours"].orEmpty().trim(),
+            distanceMeters = haversineMeters(centerLat, centerLon, lat, lon),
+            areaLabel = areaLabel
+        )
+    }
+
+    private fun mapPhotonFeatureToLocalPlace(
+        feature: PhotonFeature,
+        fallbackCategory: PlaceCategory,
+        centerLat: Double,
+        centerLon: Double,
+        areaLabel: String
+    ): LocalPlace? {
+        val props = feature.properties ?: return null
+        val coords = feature.geometry?.coordinates ?: return null
+        if (coords.size < 2) return null
+        val lon = coords[0]
+        val lat = coords[1]
+        val name = props.name?.trim()?.takeIf { it.isNotBlank() } ?: return null
+
+        val osmKey = props.osmKey.orEmpty()
+        val osmValue = props.osmValue.orEmpty()
+        val category = classifyKeyValue(osmKey, osmValue) ?: fallbackCategory
+        val sub = osmValue.ifBlank { category.displayName }
+
+        val streetLine = listOfNotNull(props.housenumber, props.street).joinToString(" ").trim()
+        val address = listOfNotNull(
+            streetLine.takeIf { it.isNotBlank() },
+            props.city?.takeIf { it.isNotBlank() },
+            props.state?.takeIf { it.isNotBlank() },
+            props.postcode?.takeIf { it.isNotBlank() }
+        ).ifEmpty { listOf(areaLabel) }.joinToString(", ")
+
+        val osmType = props.osmType?.lowercase(Locale.ROOT) ?: "n"
+        val osmId = props.osmId ?: name.hashCode().toLong()
+
+        return LocalPlace(
+            placeKey = "osm_${osmType}_$osmId",
+            name = name,
+            category = category,
+            subCategory = prettifyTag(sub),
+            address = address,
+            latitude = lat,
+            longitude = lon,
+            distanceMeters = haversineMeters(centerLat, centerLon, lat, lon),
+            areaLabel = areaLabel
+        )
     }
 
     private fun mapElementToLocalPlace(
@@ -225,6 +450,19 @@ class PlacesRepository(
             distanceMeters = dist,
             areaLabel = areaLabel
         )
+    }
+
+    private fun classifyKeyValue(key: String, value: String): PlaceCategory? {
+        return when {
+            key == "amenity" && value in listOf("fuel", "charging_station") -> PlaceCategory.GAS_STATION
+            key == "amenity" && value in listOf("restaurant", "cafe", "fast_food", "bakery", "ice_cream", "bar", "pub") ->
+                PlaceCategory.RESTAURANT
+            key == "tourism" || key == "historic" ||
+                (key == "leisure" && value in listOf("park", "nature_reserve", "garden")) ->
+                PlaceCategory.ATTRACTION
+            key == "shop" || (key == "amenity" && value == "marketplace") -> PlaceCategory.STORE
+            else -> null
+        }
     }
 
     private fun classifyPlace(tags: Map<String, String>): Pair<PlaceCategory, String>? {
@@ -263,6 +501,23 @@ class PlacesRepository(
 
             else -> null
         }
+    }
+
+    private fun formatNominatimAddress(addr: NominatimAddress?, fallbackArea: String): String {
+        if (addr == null) return fallbackArea
+        val streetLine = listOfNotNull(addr.houseNumber?.trim(), addr.road?.trim())
+            .joinToString(" ")
+            .trim()
+        val locality = (addr.city ?: addr.town ?: addr.village ?: addr.municipality)?.trim()
+        val state = addr.state?.trim()
+        val zip = addr.postcode?.trim()
+        val parts = listOfNotNull(
+            streetLine.takeIf { it.isNotBlank() },
+            locality?.takeIf { it.isNotBlank() },
+            state?.takeIf { it.isNotBlank() },
+            zip?.takeIf { it.isNotBlank() }
+        )
+        return if (parts.isNotEmpty()) parts.joinToString(", ") else fallbackArea
     }
 
     private fun formatOsmAddress(tags: Map<String, String>, fallbackArea: String): String {
