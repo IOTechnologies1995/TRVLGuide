@@ -1,0 +1,6 @@
+{
+  "name": "TRVLGuide",
+  "description": "Discover local restaurants, gas stations, attractions, and stores using your location or zip code, and save favorites to your personal travel itinerary.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

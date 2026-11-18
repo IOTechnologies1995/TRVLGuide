@@ -1,0 +1,107 @@
+{
+  "entities": {
+    "ItineraryStop": {
+      "title": "ItineraryStop",
+      "description": "A saved local place in a traveler's personal itinerary.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Google user UID owning this itinerary stop."
+        },
+        "placeKey": {
+          "type": "string",
+          "description": "Stable place identifier (e.g. osm_node_12345)."
+        },
+        "name": {
+          "type": "string",
+          "description": "Display name of the restaurant, gas station, attraction, or store."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["RESTAURANT", "GAS_STATION", "ATTRACTION", "STORE"],
+          "description": "Primary TRVLGuide place category."
+        },
+        "subCategory": {
+          "type": "string",
+          "description": "Cuisine, fuel brand, attraction type, or shop type."
+        },
+        "address": {
+          "type": "string",
+          "description": "Formatted street address or locality."
+        },
+        "latitude": {
+          "type": "number",
+          "description": "WGS84 latitude of the place."
+        },
+        "longitude": {
+          "type": "number",
+          "description": "WGS84 longitude of the place."
+        },
+        "phone": {
+          "type": "string",
+          "description": "Contact phone number if available."
+        },
+        "website": {
+          "type": "string",
+          "description": "Website URL if available."
+        },
+        "openingHours": {
+          "type": "string",
+          "description": "Opening hours string if available."
+        },
+        "areaLabel": {
+          "type": "string",
+          "description": "City, town, or zip code label where the place was found."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Traveler's personal notes for this stop."
+        },
+        "dayLabel": {
+          "type": "string",
+          "description": "Trip day or bucket label (e.g., Day 1, Day 2, Flexible)."
+        },
+        "visited": {
+          "type": "boolean",
+          "description": "Whether the traveler has visited this stop."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when saved (clients must submit FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update (clients must submit FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "placeKey",
+        "name",
+        "category",
+        "subCategory",
+        "address",
+        "latitude",
+        "longitude",
+        "phone",
+        "website",
+        "openingHours",
+        "areaLabel",
+        "notes",
+        "dayLabel",
+        "visited",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/itinerary/{stopId}": {
+      "schema": { "$ref": "#/entities/ItineraryStop" },
+      "description": "Personal saved travel itinerary stops scoped strictly to the authenticated user."
+    }
+  }
+}
