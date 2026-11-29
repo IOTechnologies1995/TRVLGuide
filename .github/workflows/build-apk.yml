@@ -41,6 +41,24 @@ jobs:
           elif [ ! -f debug.keystore ]; then
             keytool -genkeypair -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=TRVLGuide Experimental"
           fi
+      - name: Install Firebase configuration
+        env:
+          FIREBASE_GOOGLE_SERVICES_JSON: ${{ secrets.FIREBASE_GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "$FIREBASE_GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$FIREBASE_GOOGLE_SERVICES_JSON" > app/google-services.json
+          fi
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path("app/google-services.json")
+          if not p.exists():
+              raise SystemExit("Missing FIREBASE_GOOGLE_SERVICES_JSON repository secret.")
+          clients = json.loads(p.read_text()).get("client", [])
+          matching = [c for c in clients if c.get("client_info", {}).get("android_client_info", {}).get("package_name") == "com.aistudio.trvlguide.xkqrmp"]
+          if not any(o.get("client_type") == 3 and o.get("client_id") for c in matching for o in c.get("oauth_client", [])):
+              raise SystemExit("Firebase configuration must include TRVLGuide Android package and web OAuth client. Enable Google Sign-In and download updated configuration.")
+          PY
       - name: Compile APK
         run: gradle :app:assembleDebug --no-daemon --no-configuration-cache -Djava.awt.headless=true -Pksp.useKSP2=true
       - name: Prepare download
