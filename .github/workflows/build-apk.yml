@@ -32,22 +32,19 @@ jobs:
           gradle-version: '9.3.1'
       - name: Prepare environment
         run: '[ -f .env ] || cp .env.example .env || touch .env'
-      - name: Prepare signing for experimental builds
+      - name: Prepare persistent signing
         env:
-          TRVLGuide_KEYSTORE: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          APK_KEYSTORE_BASE64: ${{ secrets.APK_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$TRVLGuide_KEYSTORE" ]; then
-            printf '%s' "$TRVLGuide_KEYSTORE" | base64 --decode > debug.keystore
-          elif [ ! -f debug.keystore ]; then
-            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=TRVLGuide Experimental"
-          fi
+          test -n "$APK_KEYSTORE_BASE64" || { echo "::error::Missing persistent signing secret"; exit 1; }
+          printf '%s' "$APK_KEYSTORE_BASE64" | base64 --decode > debug.keystore
+          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null
       - name: Install Firebase configuration
         env:
           FIREBASE_GOOGLE_SERVICES_JSON: ${{ secrets.FIREBASE_GOOGLE_SERVICES_JSON }}
         run: |
-          if [ -n "$FIREBASE_GOOGLE_SERVICES_JSON" ]; then
-            printf '%s' "$FIREBASE_GOOGLE_SERVICES_JSON" > app/google-services.json
-          fi
+          test -n "$FIREBASE_GOOGLE_SERVICES_JSON" || { echo "::error::Missing Firebase configuration secret"; exit 1; }
+          printf '%s' "$FIREBASE_GOOGLE_SERVICES_JSON" > app/google-services.json
           python3 - <<'PY'
           import json
           from pathlib import Path
@@ -68,7 +65,8 @@ jobs:
           name: TRVLGuide-APK
           path: TRVLGuide.apk
       - name: Publish experimental release
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "alpha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" TRVLGuide.apk --target "$GITHUB_SHA" --title "TRVLGuide Alpha ${GITHUB_RUN_NUMBER}" --prerelease --notes "Experimental debug APK. Without a persistent signing key, subsequent builds may require uninstalling the previous version."
+          gh release create "alpha-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" TRVLGuide.apk --target "$GITHUB_SHA" --title "TRVLGuide Alpha ${GITHUB_RUN_NUMBER}" --prerelease --notes "Experimental APK with persistent signing."
